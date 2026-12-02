@@ -1,8 +1,14 @@
 #!/bin/bash
-# 一键安装：系统依赖 -> Python 环境(.venv) -> 模型 -> 开机自启
+# 一键安装：系统依赖 -> Python 环境(.venv) -> 所选模式配置 -> 开机自启
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+MODE="${DICTATE_MODE-cloud}"
+case "$MODE" in
+    cloud|local) ;;
+    *) echo "DICTATE_MODE 必须为 cloud 或 local" >&2; exit 2 ;;
+esac
+export DICTATE_MODE="$MODE"
 
 if [ "${XDG_SESSION_TYPE:-x11}" = "wayland" ]; then
     echo "警告：当前是 Wayland 会话。本程序依赖 X11（全局按键监听和 xdotool），安装可以继续，"
@@ -44,8 +50,10 @@ if [ ! -x .venv/bin/python ]; then
 fi
 if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then  # 缺 python3-venv 时 venv 里没有 pip
     echo "引导 pip"
-    curl -fsSL --max-time 60 -o /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py \
-        && .venv/bin/python /tmp/get-pip.py -q
+    INSTALL_TMP=$(mktemp -d "${TMPDIR:-/tmp}/voice-dictation-install.XXXXXX")
+    trap 'rm -rf -- "$INSTALL_TMP"' EXIT
+    curl -fsSL --max-time 60 -o "$INSTALL_TMP/get-pip.py" https://bootstrap.pypa.io/get-pip.py \
+        && .venv/bin/python "$INSTALL_TMP/get-pip.py" -q
 fi
 .venv/bin/python -m pip install -q --upgrade pip
 # pynput 在 Linux 上依赖 evdev，需要编译（要 python3-dev）；X11 后端用不到它，装不上就 --no-deps
@@ -55,11 +63,14 @@ if ! .venv/bin/python -m pip install -q -r requirements.txt; then
     .venv/bin/python -m pip install -q --no-deps pynput
 fi
 
-# 3. 模型
-./download_model.sh
+# 3. 本地模式单独安装推理依赖与模型；云端模式不加载模型
+if [ "$MODE" = local ]; then
+    .venv/bin/python -m pip install -q -r requirements-local.txt
+    ./download_model.sh
+fi
 
 # 4. 开机自启：systemd 用户服务，随图形会话启动，崩溃自动重启
-chmod +x run.sh download_model.sh uninstall.sh
+chmod +x run.sh uninstall.sh
 rm -f ~/.config/autostart/voice-dictation.desktop  # 旧版的 XDG autostart，留着会和服务各起一份
 mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/voice-dictation.service <<UNIT
@@ -69,6 +80,7 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
+Environment=DICTATE_MODE=$MODE
 ExecStart=$DIR/run.sh
 Restart=on-failure
 RestartSec=5
@@ -79,7 +91,10 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable voice-dictation.service
 
-# 5. 立即启动
-systemctl --user restart voice-dictation.service
-echo
-echo "安装完成，已在后台启动。长按左 Alt 说话，松开输入。日志: $DIR/dictation.log"
+# 5. 配置未完成时不启动，也不会打开麦克风或访问云端
+if .venv/bin/python -I dictate.py --check-config; then
+    systemctl --user restart voice-dictation.service
+    echo "安装完成，已在后台启动。长按左 Alt 说话，松开输入。日志: $DIR/dictation.log"
+else
+    echo "依赖和服务已安装（$MODE 模式）；请按 README 完成所选模式配置后再启动。"
+fi

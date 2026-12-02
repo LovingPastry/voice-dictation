@@ -1,4 +1,4 @@
-sherpa-onnx>=1.10
+websocket-client>=1.8,<2
 sounddevice>=0.4
 numpy>=1.23
 pynput>=1.7

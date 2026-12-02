@@ -1,79 +1,143 @@
 # voice-dictation
 
-Linux 桌面的本地中文语音听写：**按住左 Alt 说话，松开后文字自动输入到光标处。**
+Linux 桌面中文听写：**按住左 Alt 说话，悬浮窗显示文字预览；松开后将最终文字输入到原窗口。**
 
-- 完全离线：使用 [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（经 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 推理），CPU 即可，25 秒语音识别约 0.4 秒
-- 边说边出字：屏幕底部悬浮窗实时显示识别结果，带音量波形
-- 自动标点和数字规整，支持中英混说
-- 不依赖输入法框架，与 fcitx / ibus / 搜狗等共存
+支持两种模式，通过 `DICTATE_MODE` 选择，默认 `cloud`，出错时不会自动切换模式。
 
-## 环境要求
+| 模式 | 火山引擎 API：`cloud`（默认） | 本地转写：`local` |
+|---|---|---|
+| 识别服务 | 豆包流式语音识别模型 2.0 小时版 | SenseVoice int8 / sherpa-onnx，CPU 推理 |
+| 文字预览 | 边录边传，接收云端流式结果 | 定时对本地录音重新识别；SenseVoice 本身为非流式模型 |
+| 网络和费用 | 听写音频上传火山引擎，需要联网，可能按平台规则计费 | 模型下载后可离线使用，无 API 费用 |
+| 配置 | 语音服务 API Key | 额外推理依赖及约 230MB 模型，无需 Key |
 
-- Linux + **X11 会话**（Wayland 下无法全局监听按键和模拟粘贴）
-- Python 3.9+，或者 conda
-- 已在 Ubuntu 20.04 / GNOME 上测试；已适配 Ubuntu 24.04（需 Xorg 会话）
-- Ubuntu 22.04 / 24.04 的 GNOME 默认是 Wayland：登录界面点右下角齿轮，选 **Ubuntu on Xorg**
+两种模式都只在松手后粘贴最终文字，不保存录音、不记录转写正文或密钥。单次录音最多 60 秒，松手后最多等待 30 秒；错误提示显示 5 秒后自动收起。云端模式不加载本地模型，本地模式不读取云端 Key、不调用 API。
 
-## 安装
+## 环境与首次安装
+
+- Linux + **X11 会话**；Ubuntu 登录时选择 **Ubuntu on Xorg**。Wayland 无法支持这里的全局按键监听和模拟粘贴。
+- Python 3.9+（带 venv）或 conda，以及麦克风。
+- 安装脚本会安装系统和 Python 依赖，并配置 systemd 用户服务随图形会话启动。
+
+在仓库目录执行其中一种：
 
 ```bash
-git clone <本仓库地址> ~/voice-dictation
-cd ~/voice-dictation
+# 默认：火山引擎 API；先完成下面的云端 Key 配置
 ./install.sh
+
+# 本地转写：安装额外依赖、下载并校验模型
+DICTATE_MODE=local ./install.sh
 ```
 
-`install.sh` 会依次完成：
+本地安装只在下载依赖与模型时需要联网。云端安装不下载模型；Key 尚未配置时只完成安装，暂不启动。安装器会将所选模式写入用户服务；如果曾用 `systemctl --user edit` 设置模式，已有覆盖文件优先。
 
-1. 用 apt 安装 `xdotool x11-utils libportaudio2 libxcb-cursor0 fonts-noto-cjk python3-venv`（需要 sudo）
-2. 在项目目录创建 `.venv` 并安装 Python 依赖（系统 Python 低于 3.9 时改用 conda）
-3. 下载模型（约 230MB，优先 ModelScope，其次 HuggingFace，下载后校验 sha256）
-4. 添加开机自启（systemd 用户服务 `~/.config/systemd/user/voice-dictation.service`，崩溃自动重启），并立即启动
+## 火山引擎 API 配置
 
-没有 sudo 时，`install.sh` 会把 xdotool、portaudio 等解压到项目内 `.local/` 代替系统安装。
+1. 登录[豆包语音控制台](https://console.volcengine.com/speech/new)，完成账号要求的认证，开通**豆包流式语音识别模型 2.0 小时版**，确认额度、余额和当前计费规则。
+2. 在新版控制台“API Key 管理”创建具有语音服务权限的 API Key。它不是火山通用 AccessKey / SecretKey，也不是方舟聊天模型 API Key。
+3. 本程序使用资源标识 `volc.seedasr.sauc.duration` 和优化双向流式接口 `bigmodel_async`；需要能访问 `openspeech.bytedance.com:443`。
+4. 在本机创建个人配置文件，并在编辑器中填写密钥：
+
+   ```bash
+   mkdir -p ~/.config/voice-dictation
+   chmod 700 ~/.config/voice-dictation
+   (umask 077; touch ~/.config/voice-dictation/volcengine.json)
+   chmod 600 ~/.config/voice-dictation/volcengine.json
+   nano ~/.config/voice-dictation/volcengine.json
+   ```
+
+   ```json
+   {"api_key": "在本机编辑器填写语音服务API Key"}
+   ```
+
+   文件必须属于当前用户，且不允许其他用户访问；程序拒绝符号链接。不要将密钥放入命令行、聊天或仓库。
+
+已有安装升级到云端模式时，补装当前依赖，再预检：
+
+```bash
+.venv/bin/python -m pip install -r requirements.txt
+DICTATE_MODE=cloud .venv/bin/python -I dictate.py --check-config
+```
+
+云端预检只检查配置格式和文件权限，不联网、不录音，不能证明 Key 已获授权或额度充足。`55000000` 表示服务端暂时异常，不能据此判断额度不足；日志中的请求 ID / Logid 可用于排查。
+
+官方参考：[火山引擎协议、鉴权及流式接口](https://docs.volcengine.com/docs/doubao-voice/large-model-streaming-automatic-speech-recognition-api-1?lang=zh)。
+
+## 本地转写配置
+
+已有安装保留了模型时，可以直接复用；本地模式无需配置 API Key。
+
+```bash
+.venv/bin/python -m pip install -r requirements.txt -r requirements-local.txt
+./download_model.sh
+DICTATE_MODE=local .venv/bin/python -I dictate.py --check-config
+```
+
+模型保存在 `models/sense-voice/model.int8.onnx` 和 `models/sense-voice/tokens.txt`，约 230MB。下载脚本校验 SHA-256，已有完整模型时不会重复下载。预检会检查本地依赖并加载模型，不联网、不打开麦克风；依赖缺失、模型缺失或加载失败时明确报错。
+
+本地使用 4 个 CPU 推理线程，约每 0.35 秒重新识别当前音频段来更新预览，长句会切段冻结前文。它是定时重识别预览，速度取决于 CPU；取消时会等待已经开始的单次推理返回，之后丢弃结果。
+
+官方参考：[sherpa-onnx SenseVoice](https://k2-fsa.github.io/sherpa/onnx/sense-voice/index.html)。
+
+## 切换模式与启动
+
+对已经安装的 systemd 用户服务，先完成目标模式配置，再编辑覆盖文件：
+
+```bash
+systemctl --user edit voice-dictation.service
+```
+
+切到本地时写入：
+
+```ini
+[Service]
+Environment=DICTATE_MODE=local
+```
+
+切回火山引擎 API 时，将同一项改为 `Environment=DICTATE_MODE=cloud`。保存后执行：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart voice-dictation.service
+```
+
+只想临时手动运行时，先停止后台服务，再选择一种启动命令；程序有单实例锁，已有实例运行时新进程会退出。
+
+```bash
+systemctl --user stop voice-dictation.service
+DICTATE_MODE=local ./run.sh
+# 或：DICTATE_MODE=cloud ./run.sh
+```
+
+手动运行用 `Ctrl+C` 停止。恢复后台服务用 `systemctl --user start voice-dictation.service`，它会继续使用服务配置中的模式。配置检查失败返回状态码 78；正常启动缺少配置时也会说明原因后退出，不会自动切换到另一模式。
 
 ## 使用
 
 | 操作 | 效果 |
 |---|---|
-| 按住左 Alt 超过 0.25 秒 | 开始录音，弹出悬浮窗 |
-| 松开左 Alt | 识别完成，文字粘贴到当前光标处 |
-| 短按 Alt、Alt+Tab 等组合键 | 照常使用，不触发录音 |
-| 录音中按下其他键 | 取消本次听写 |
+| 按住左 Alt 超过 0.25 秒 | 开始听写，显示波形和文字预览 |
+| 松开左 Alt | 等待最终结果并输入原窗口 |
+| 短按 Alt、Alt+Tab 等组合键 | 保留普通快捷键行为，不开始听写 |
+| 录音中按其他键 | 取消本次听写，不输入文字；云端停止继续上传 |
+| 转写结束前再次长按 Alt | 保留上次结果并提示等待，不叠加识别任务 |
+| 返回时已切换到其他窗口 | 结果复制到剪贴板，提示手动粘贴 |
 
-- 手动启动：`./run.sh`（重复启动会自动退出）
-- 日志：`dictation.log`。默认不记录识别出的文字，排查问题时用 `DICTATE_DEBUG=1 ./run.sh` 启动
-- 卸载：`./uninstall.sh`，然后删除项目目录
+同一窗口内切换光标位置无法可靠检测，等待结果时请保持输入位置。云端从开始听写即上传，取消前已发送的音频仍可能计费；不自动重试。两种模式的音频处理积压均有上限，处理跟不上时会取消并提示。
 
-## 工作原理
+状态和错误记录在 `dictation.log`。错误、空结果和手动粘贴提示会自动收起，旧计时器不会隐藏新录音。USB 麦克风断线后会尝试恢复，可用 `DICTATE_MIC` 指定录音源名称匹配。
 
-- **流式预览**：SenseVoice 是非流式模型，但速度很快。按住期间每 0.35 秒对已录音频重新识别一次，所以能边说边出字；超过 12 秒的长段会在停顿处切开，已切出的部分不再重复识别
-- **输入文字**：`xdotool type` 输入中文会丢字乱序，所以改为写入剪贴板后模拟 Ctrl+V（终端里用 Ctrl+Shift+V），粘贴后恢复原剪贴板内容
-- **麦克风守护**：显示器自带的摄像头麦克风会随显示器断电消失，PulseAudio 会把录音流挪到扬声器回环等其他源，麦克风回来后也不一定挪回去。程序每 2 秒检查一次：声卡初始化失败停在没有录音源的配置时切回录音配置，录音流不在目标麦克风上就挪回去；麦克风不在期间丢弃录到的声音，悬浮窗提示"麦克风未连接"
-- **防止 Alt 唤出菜单栏**：开始录音时注入一个无映射的 F20 键，避免 Firefox 等程序在松开 Alt 时激活菜单栏
+## 验证
 
-## 自定义
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m py_compile dictate.py
+bash -n install.sh
+```
 
-在 `dictate.py` 顶部修改常量：
+离线测试覆盖模式选择、依赖与配置错误、流式收发、本地重识别预览、取消和迟到结果、提示自动收起。另已用合成音频验证真实云端 API 与本地模型均可在结束录音前显示预览并返回最终结果，Qt 无屏幕模式验证了提示收起。真人麦克风、实际桌面粘贴和计费金额未在本轮重新验证。
 
-| 常量 | 默认值 | 说明 |
-|---|---|---|
-| `HOLD_THRESHOLD` | 0.25 | 按住多久才开始录音（秒） |
-| `PREVIEW_INTERVAL` | 0.35 | 悬浮窗刷新间隔（秒） |
-| `NUM_THREADS` | 4 | 推理线程数 |
-| `TEXT_MAX_WIDTH` / `TEXT_MAX_LINES` | 560 / 2 | 悬浮窗文字区的最大宽度和行数 |
-
-默认守护第一个 USB 麦克风。要指定别的麦克风，用 `pactl list sources short` 查看名称，然后设置环境变量 `DICTATE_MIC` 为名称中的一段，例如 `DICTATE_MIC=Webcam ./run.sh`。
-
-识别语言在 `Recognizer` 中设置，默认是 `language="zh"`。设为 `auto` 时，遇到噪声容易误判成日文或韩文。
-
-## 常见问题
-
-- **按 Alt 没反应**：确认是 X11 会话（`echo $XDG_SESSION_TYPE`），并查看 `dictation.log`
-- **识别不准**：换一个好点的麦克风；在系统声音设置里选对输入设备（程序使用默认录音设备）
-- **重启显示器后一段时间不能录音**：麦克风在显示器上时，显示器重新上电后要 1~2 分钟 USB 才稳定，这段时间悬浮窗会提示"麦克风未连接"，连上后程序自动恢复，不用重启程序
-- **悬浮窗出现但几乎识别不出字**：多半是默认输入设备选成了没插的耳机麦克风。在"设置 → 声音 → 输入"里改成内置麦克风（Digital Microphone），然后 `systemctl --user restart voice-dictation`
-- **某个程序里粘贴失败**：如果它不响应 Ctrl+V，可以把它的 WM_CLASS（用 `xprop WM_CLASS` 查看）加进 `TERMINAL_CLASSES`
+首次使用建议先录 3–5 秒普通测试语句，检查预览、最终文字、原窗口粘贴和切窗复制，再测试长句。
 
 ## 许可
 
-MIT。模型 SenseVoice 遵循其[原始许可](https://github.com/FunAudioLLM/SenseVoice/blob/main/LICENSE)，由本程序在安装时下载，不随仓库分发。
+MIT。
